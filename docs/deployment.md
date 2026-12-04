@@ -11,6 +11,8 @@ The deployment is divided into two Terraform stages:
 
 The application is built locally with Docker and loaded into the Kind cluster.
 
+The platform includes application workloads, ingress, autoscaling, metrics monitoring, and centralized log collection.
+
 ## 2. Prerequisites
 
 The following tools must be installed on the host machine:
@@ -140,6 +142,8 @@ The platform module manages:
 - Metrics Server.
 - Horizontal Pod Autoscaler.
 - Prometheus and Grafana.
+- Loki log aggregation.
+- Grafana Alloy log collection.
 - ServiceMonitor and dashboard ConfigMaps.
 
 ### 6.1 Configure the Demonstration Secret
@@ -280,6 +284,90 @@ The following dashboards should be available:
 
 Dashboard definitions are maintained as JSON files under `monitoring/dashboards/` and provisioned through Terraform-managed ConfigMaps.
 
+### 9.1 Verify Grafana Data Sources
+
+Grafana is configured with Prometheus and Loki data sources.
+
+To verify the configured data sources through the Grafana API, run:
+
+```bash
+curl -s -u admin \
+  http://127.0.0.1:3000/api/datasources \
+  | jq '.[] | {name, type, url, isDefault}'
+```
+
+The expected data sources include:
+
+- Prometheus (`prometheus`).
+- Loki (`loki`).
+
+Prometheus is the default data source.
+
+To verify Loki connectivity, retrieve its UID:
+
+```bash
+LOKI_UID=$(curl -s -u admin \
+  http://127.0.0.1:3000/api/datasources \
+  | jq -r '.[] | select(.name == "Loki") | .uid')
+```
+
+Run the health check:
+
+```bash
+curl -s -u admin \
+  -X POST \
+  "http://127.0.0.1:3000/api/datasources/uid/${LOKI_UID}/health" \
+  | jq
+```
+
+A successful connection returns:
+
+```json
+{
+  "message": "Data source successfully connected.",
+  "status": "OK"
+}
+```
+
+### 9.2 Explore Application Logs
+
+Grafana Explore provides an interface for querying logs stored in Loki.
+
+1. Open Grafana.
+2. Navigate to **Explore**.
+3. Select the **Loki** data source.
+4. Switch to Code mode.
+5. Enter the following LogQL query:
+
+```logql
+{namespace="devops-platform"}
+```
+
+6. Select a suitable time range, such as **Last 1 hour**.
+7. Click **Run query**.
+
+The query returns log streams from the Axew application namespace.
+
+To filter logs by container:
+
+```logql
+{namespace="devops-platform", container="axew-api"}
+```
+
+To filter log entries containing HTTP 200 responses:
+
+```logql
+{namespace="devops-platform"} |= "status=200"
+```
+
+The available log labels include:
+
+- `namespace`
+- `pod`
+- `container`
+- `job`
+- `stream`
+
 ## 10. Access Prometheus
 
 Create a port-forward:
@@ -310,11 +398,108 @@ container_memory_working_set_bytes{
 } / 1024 / 1024
 ```
 
-## 11. Destroy the Environment
+## 11. Validate the Logging Stack
+
+The logging stack consists of Loki and Grafana Alloy.
+
+All components are deployed in the `monitoring` namespace.
+
+### 11.1 Check Monitoring Components
+
+List the monitoring Pods:
+
+```bash
+kubectl get pods -n monitoring
+```
+
+Check the Alloy DaemonSet:
+
+```bash
+kubectl get daemonset alloy -n monitoring
+```
+
+The desired, current, and ready Pod counts should match the number of Kubernetes nodes.
+
+Check the Loki StatefulSet:
+
+```bash
+kubectl get statefulset loki -n monitoring
+```
+
+The expected configuration is one Loki replica.
+
+### 11.2 Check Loki Storage
+
+Inspect the PersistentVolumeClaim:
+
+```bash
+kubectl get pvc -n monitoring
+```
+
+The Loki storage claim should be in the `Bound` state.
+
+The current laboratory configuration uses a 5 GiB PersistentVolumeClaim backed by the local-path storage provisioner.
+
+### 11.3 Verify Alloy Log Collection
+
+Inspect Alloy logs:
+
+```bash
+kubectl logs -n monitoring \
+  daemonset/alloy \
+  -c alloy --tail=100
+```
+
+Check whether Alloy Pods are running on the cluster nodes:
+
+```bash
+kubectl get pods -n monitoring \
+  -l app.kubernetes.io/name=alloy -o wide
+```
+
+Alloy should run as a DaemonSet, with one agent on each node.
+
+### 11.4 Verify Log Ingestion Through Loki
+
+If Loki is accessible through a local port-forward, query its HTTP API.
+
+Create the port-forward:
+
+```bash
+kubectl port-forward -n monitoring svc/loki 3101:3100
+```
+
+Keep this terminal running.
+
+In another terminal, query recent application logs:
+
+```bash
+START=$(date -u -d '1 hour ago' +%s)000000000
+END=$(date -u +%s)000000000
+
+curl -G -s 'http://127.0.0.1:3101/loki/api/v1/query_range' \
+  --data-urlencode 'query={namespace="devops-platform"}' \
+  --data-urlencode "start=${START}" \
+  --data-urlencode "end=${END}" \
+  --data-urlencode 'limit=20' \
+  --data-urlencode 'direction=backward' \
+  | jq
+```
+
+A successful response should include:
+
+- `"status": "success"`.
+- `"resultType": "streams"`.
+- Log streams containing the `devops-platform` namespace.
+- Kubernetes labels such as Pod and container names.
+
+This verifies the log ingestion path from Alloy to Loki.
+
+## 12. Destroy the Environment
 
 The infrastructure must be destroyed in reverse provisioning order.
 
-### 11.1 Destroy the Platform
+### 12.1 Destroy the Platform
 
 Navigate to the platform module:
 
@@ -333,12 +518,12 @@ cd ../..
 
 Confirm the destruction when prompted.
 
-### 11.2 Destroy the Cluster
+### 12.2 Destroy the Cluster
 
 Navigate to the cluster module:
 
 ```bash
-cd ../cluster
+cd terraform/cluster
 ```
 
 Run:
@@ -359,12 +544,15 @@ Only the cluster managed by this Terraform module should be destroyed.
 
 **Do not use `kind delete clusters --all`**, because it can remove unrelated Kind clusters.
 
-## 12. Important Considerations
+## 13. Important Considerations
 
 - Terraform state is stored locally in each module.
 - Terraform state files must not be committed to Git.
 - Kubernetes Secrets may be stored in Terraform state. Protect local state files accordingly.
-- The application image must be loaded into Kind before deployment.
+- The application image must be loaded into Kind before deploying the application.
 - Grafana persistence is disabled, so dashboard data and other runtime changes are not retained after recreation.
+- Loki uses a single replica with filesystem-based storage and a 72-hour retention period.
+- Loki storage uses a local-path PersistentVolume and does not provide high availability.
+- Prometheus retention is limited to three days.
 - Metrics Server uses `--kubelet-insecure-tls` as a laboratory-specific workaround.
 - The environment is intended for development, testing, and technical demonstration purposes.

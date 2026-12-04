@@ -440,3 +440,42 @@ resource "kubernetes_config_map_v1" "grafana_kubernetes_overview_dashboard" {
     helm_release.monitoring_stack
   ]
 }
+
+resource "helm_release" "loki" {
+  name       = "loki"
+  repository = "https://grafana-community.github.io/helm-charts"
+  chart      = "loki"
+  version    = "21.6.5"
+
+  namespace = "monitoring"
+
+  values = [
+    file("${path.module}/loki-values.yaml")
+  ]
+
+  wait    = true
+  timeout = 600
+
+  depends_on = [
+    helm_release.monitoring_stack
+  ]
+}
+
+resource "helm_release" "alloy" {
+  name       = "alloy"
+  repository = "https://grafana.github.io/helm-charts"
+  chart      = "alloy"
+  version    = "1.16.0"
+  namespace  = "monitoring"
+
+  values = [
+    file("${path.module}/alloy-values.yaml")
+  ]
+
+  wait    = true
+  timeout = 600
+
+  depends_on = [
+    helm_release.loki
+  ]
+}

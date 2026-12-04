@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-Axew is a local DevOps platform designed to demonstrate infrastructure provisioning, container orchestration, observability, autoscaling, and infrastructure validation.
+Axew is a local DevOps platform designed to demonstrate infrastructure provisioning, container orchestration, observability, autoscaling, centralized logging, and infrastructure validation.
 
 The environment runs on a local Kubernetes cluster provisioned with Kind. Terraform manages both the cluster infrastructure and the Kubernetes resources deployed inside it.
 
@@ -18,7 +18,9 @@ The platform includes:
 - Traefik for HTTP ingress.
 - Metrics Server and HPA for resource metrics and autoscaling.
 - Prometheus for metrics collection.
-- Grafana for visualization and dashboards.
+- Grafana Alloy for Kubernetes log collection.
+- Loki for centralized log storage and querying.
+- Grafana for metrics visualization and log exploration.
 - GitHub Actions for automated infrastructure validation.
 
 ## 2. Architecture Diagram
@@ -67,9 +69,15 @@ flowchart TB
             Prometheus["Prometheus"]
             Grafana["Grafana"]
             Dashboards["Dashboard ConfigMaps"]
+            Alloy["Grafana Alloy DaemonSet"]
+            Loki["Loki"]
+            LokiGateway["Loki Gateway"]
 
             Prometheus --> Grafana
             Dashboards --> Grafana
+            Alloy -->|"Pushes logs"| LokiGateway
+            LokiGateway --> Loki
+            Loki -->|"Log queries"| Grafana
         end
 
         MetricsServer["Metrics Server"]
@@ -80,6 +88,9 @@ flowchart TB
 
         Prometheus -->|"Scrapes /metrics"| Pod1
         Prometheus -->|"Scrapes /metrics"| Pod2
+
+        Pod1 -. "Container logs" .-> Alloy
+        Pod2 -. "Container logs" .-> Alloy
 
         MetricsServer --> HPA
     end
@@ -189,9 +200,9 @@ Terraform ignores changes to the Deployment replica field to avoid conflicting w
 
 ### 3.6 Monitoring and Observability
 
-The monitoring stack is installed using the `kube-prometheus-stack` Helm chart.
+The observability stack is installed using Helm releases managed by Terraform.
 
-Its main components are:
+It includes Prometheus, Grafana, Grafana Alloy, and Loki.
 
 **Prometheus**
 
@@ -205,7 +216,29 @@ Its main components are:
 - Provides dashboards for application and Kubernetes observability.
 - Uses ConfigMaps for dashboard provisioning.
 - Discovers dashboards through the Grafana sidecar.
+- Includes Prometheus and Loki data sources.
+- Provides Grafana Explore for querying and inspecting application logs.
 - Runs without persistent storage in this laboratory environment.
+
+**Grafana Alloy**
+
+- Runs as a Kubernetes DaemonSet in the `monitoring` namespace.
+- Deploys one agent on each cluster node.
+- Discovers Kubernetes Pods through the Kubernetes API.
+- Collects container log files from `/var/log/pods`.
+- Extracts Kubernetes metadata such as namespace, Pod, container, and job labels.
+- Processes containerd CRI log entries.
+- Forwards collected logs to the Loki Gateway.
+
+The node-local log collection approach allows each Alloy instance to collect logs from Pods running on its own node.
+
+**Loki**
+
+- Provides centralized log storage and querying.
+- Runs in monolithic mode with one replica.
+- Uses filesystem-based storage backed by a 5 GiB PersistentVolumeClaim.
+- Uses a 72-hour log retention period.
+- Exposes an internal Gateway Service for log ingestion and queries.
 
 **Metrics Server**
 
@@ -230,6 +263,36 @@ Terraform creates ConfigMaps from these dashboard files.
 
 Grafana's dashboard sidecar detects the ConfigMaps and provisions the dashboards automatically.
 
+### 3.8 Log Collection and Storage
+
+The log collection pipeline uses Alloy and Loki.
+
+Alloy runs on every Kind node and discovers the Pods assigned to its own node.
+
+The agent reads container log files from the node's `/var/log/pods` directory, extracts Kubernetes metadata, and forwards the processed entries to Loki through its Gateway Service.
+
+Loki stores the received log streams and makes them available through its query API.
+
+Grafana connects to Loki through an internal Kubernetes Service URL and provides log exploration through LogQL.
+
+The main labels available for log filtering include:
+
+| Label       | Description                                     |
+| ----------- | ----------------------------------------------- |
+| `namespace` | Kubernetes namespace.                           |
+| `pod`       | Kubernetes Pod name.                            |
+| `container` | Container name.                                 |
+| `job`       | Namespace and Pod identifier.                   |
+| `stream`    | Container log stream, such as stdout or stderr. |
+
+Example LogQL query:
+
+```logql
+{namespace="devops-platform"}
+```
+
+This query returns log streams from the Axew application namespace.
+
 ## 4. Communication Flow
 
 ### 4.1 Application Request Flow
@@ -248,7 +311,19 @@ Grafana's dashboard sidecar detects the ConfigMaps and provisions the dashboards
 4. Metrics are stored in Prometheus.
 5. Grafana queries Prometheus to display dashboards.
 
-### 4.3 Autoscaling Flow
+### 4.3 Log Collection Flow
+
+1. Application containers write logs to their standard output and standard error streams.
+2. Kubernetes exposes the container log files under the node's `/var/log/pods` directory.
+3. Alloy discovers Pods running on its local node.
+4. Alloy reads and processes the container log entries.
+5. Kubernetes metadata is attached to the log streams.
+6. Alloy forwards the processed logs to the Loki Gateway.
+7. Loki stores the log streams.
+8. Grafana queries Loki through its configured data source.
+9. Operators use Grafana Explore and LogQL to inspect application logs.
+
+### 4.4 Autoscaling Flow
 
 1. Metrics Server collects resource utilization information.
 2. The Kubernetes Metrics API makes resource metrics available.
@@ -279,6 +354,10 @@ Terraform Platform Module
           |
           +------> Prometheus and Grafana
           |
+          +------> Loki
+          |
+          +------> Grafana Alloy
+          |
           v
     Operational Platform
 ```
@@ -296,6 +375,10 @@ The application container follows several security practices:
 - Uses the RuntimeDefault seccomp profile.
 - Receives configuration through a ConfigMap and a Kubernetes Secret.
 
+Alloy requires access to Kubernetes metadata and node-local container log files to perform log collection.
+
+The Loki Gateway and application monitoring services are exposed internally through Kubernetes Services.
+
 The Metrics Server currently uses `--kubelet-insecure-tls` to accommodate the local Kind laboratory environment.
 
 This setting disables kubelet serving certificate verification and must not be treated as a production security configuration.
@@ -306,11 +389,15 @@ The current environment is intended for development and demonstration purposes, 
 
 - Kind runs locally and is not a production Kubernetes distribution.
 - Grafana persistence is disabled.
-- Alertmanager is disabled.
+- Loki runs with a single replica and does not provide high availability.
+- Loki uses filesystem-based storage backed by a local-path PersistentVolume.
+- Loki retention is limited to 72 hours.
 - Prometheus retention is limited to three days.
+- Alertmanager is disabled.
 - Terraform state is stored locally.
 - Metrics Server uses an insecure kubelet TLS configuration for the laboratory environment.
 - The platform does not currently include a production-grade secret management solution.
+- Log collection depends on node-local container log files being available to Alloy.
 
 ## 8. Repository Structure
 

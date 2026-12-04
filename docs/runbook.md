@@ -621,3 +621,390 @@ curl -i -H "Host: platform.local" \
 ```
 
 Expected result: HTTP 200 and a healthy application response.
+
+## 8. Centralized Logging Troubleshooting
+
+### 8.1 Overview
+
+Axew uses a centralized logging pipeline to collect, process, store and query Kubernetes application logs.
+
+The logging pipeline consists of:
+
+1. Application containers write logs to standard output and standard error.
+2. Grafana Alloy runs as a DaemonSet and collects container logs from each Kubernetes node.
+3. Alloy adds Kubernetes metadata and forwards the logs to the Loki Gateway.
+4. Loki receives and stores the log streams.
+5. Grafana queries Loki through its configured data source.
+
+The expected logging flow is:
+
+```text
+Application Pods
+      |
+      v
+Kubernetes Node Logs (/var/log/pods)
+      |
+      v
+Grafana Alloy (DaemonSet)
+      |
+      v
+Loki Gateway
+      |
+      v
+Loki
+      |
+      v
+Grafana Explore
+```
+
+### 8.2 Initial Logging Stack Inspection
+
+Check the status of the logging components:
+
+```bash
+kubectl get pods -n monitoring -o wide
+```
+
+Verify the Alloy DaemonSet:
+
+```bash
+kubectl get daemonset alloy -n monitoring
+```
+
+The expected number of ready Alloy Pods should match the number of Kubernetes nodes.
+
+Verify the Loki StatefulSet:
+
+```bash
+kubectl get statefulset loki -n monitoring
+```
+
+Check persistent storage:
+
+```bash
+kubectl get pvc -n monitoring
+```
+
+The Loki persistent volume claim should be in the `Bound` state.
+
+### 8.3 Alloy Troubleshooting
+
+#### Symptoms
+
+- Application logs are missing from Loki.
+- New log entries are not appearing in Grafana Explore.
+- Alloy Pods are not running or ready.
+- Alloy reports errors while reading or forwarding logs.
+
+#### Investigation
+
+Check the Alloy DaemonSet:
+
+```bash
+kubectl describe daemonset alloy -n monitoring
+```
+
+List Alloy Pods:
+
+```bash
+kubectl get pods -n monitoring -o wide | grep alloy
+```
+
+Inspect the logs of an Alloy Pod:
+
+```bash
+kubectl logs <alloy-pod-name> -n monitoring \
+  --all-containers --tail=100
+```
+
+Check recent events:
+
+```bash
+kubectl get events -n monitoring \
+  --sort-by='.lastTimestamp'
+```
+
+Verify that Alloy Pods are scheduled across the cluster nodes and that the DaemonSet has all expected replicas available.
+
+#### Possible Causes
+
+- Alloy DaemonSet Pods are not ready.
+- Missing permissions to discover Kubernetes Pods.
+- Host log directory is not mounted correctly.
+- Alloy configuration contains invalid components or references.
+- Loki Gateway is unreachable.
+- Network connectivity problems between Alloy and Loki.
+
+#### Resolution
+
+1. Check the Alloy Pod status and events.
+2. Inspect Alloy logs for configuration, discovery or forwarding errors.
+3. Verify the DaemonSet configuration and host log mounts.
+4. Confirm that Loki and its Gateway are running.
+5. Correct the configuration in the repository.
+6. Apply Terraform-managed changes through Terraform.
+
+### 8.4 Loki Troubleshooting
+
+#### Symptoms
+
+- Loki is unavailable.
+- Grafana cannot query Loki.
+- Logs are not being ingested.
+- Loki Pods are restarting.
+- Persistent storage is unavailable.
+
+#### Investigation
+
+Check Loki and Gateway Pods:
+
+```bash
+kubectl get pods -n monitoring -o wide | grep loki
+```
+
+Inspect the Loki StatefulSet:
+
+```bash
+kubectl describe statefulset loki -n monitoring
+```
+
+Inspect Loki container logs:
+
+```bash
+kubectl logs -n monitoring loki-0 \
+  --all-containers --tail=100
+```
+
+Check persistent storage:
+
+```bash
+kubectl get pvc -n monitoring
+kubectl describe pvc storage-loki-0 -n monitoring
+```
+
+Verify Loki readiness through its direct Service.
+
+In one terminal, start port forwarding:
+
+```bash
+kubectl port-forward -n monitoring \
+  svc/loki 3101:3100
+```
+
+In another terminal, check the readiness endpoint:
+
+```bash
+curl -i http://127.0.0.1:3101/ready
+```
+
+The expected response is HTTP `200 OK`.
+
+If local port `3101` is already in use, select another available local port and adjust the URL accordingly.
+
+#### Possible Causes
+
+- Loki Pod is not ready.
+- Loki persistent volume claim is not bound.
+- Gateway or Loki Service is unavailable.
+- Alloy cannot reach the Gateway.
+- Loki has encountered ingestion or storage errors.
+
+#### Resolution
+
+1. Verify Loki Pod readiness and recent events.
+2. Inspect Loki logs for ingestion or storage errors.
+3. Confirm that the persistent volume claim is bound.
+4. Verify connectivity to the Loki Service.
+5. Check Alloy logs if ingestion is failing.
+6. Correct Terraform-managed configuration and apply the changes through Terraform.
+
+### 8.5 Grafana Data Source Troubleshooting
+
+#### Symptoms
+
+- Loki is unavailable in Grafana Explore.
+- Grafana reports a data source connection error.
+- LogQL queries fail.
+- The Loki data source health check does not return `OK`.
+
+#### Investigation
+
+Verify that the Grafana Service is available:
+
+```bash
+kubectl get service kube-prometheus-stack-grafana \
+  -n monitoring
+```
+
+Check the Grafana Pods:
+
+```bash
+kubectl get pods -n monitoring | grep grafana
+```
+
+Forward a local port to Grafana:
+
+```bash
+kubectl port-forward -n monitoring \
+  svc/kube-prometheus-stack-grafana 3000:80
+```
+
+Open Grafana:
+
+```text
+http://localhost:3000
+```
+
+Verify the configured data sources through the Grafana API:
+
+```bash
+curl -s -u admin \
+  http://127.0.0.1:3000/api/datasources \
+  | jq '.[] | {name, type, url, isDefault}'
+```
+
+Retrieve the Loki data source UID:
+
+```bash
+LOKI_UID=$(curl -s -u admin \
+  http://127.0.0.1:3000/api/datasources \
+  | jq -r '.[] | select(.type == "loki") | .uid')
+
+echo "$LOKI_UID"
+```
+
+Check the Loki data source health:
+
+```bash
+curl -s -u admin \
+  -X POST \
+  "http://127.0.0.1:3000/api/datasources/uid/${LOKI_UID}/health" \
+  | jq
+```
+
+The expected response is:
+
+```json
+{
+  "message": "Data source successfully connected.",
+  "status": "OK"
+}
+```
+
+#### Possible Causes
+
+- Loki data source is missing or incorrectly configured.
+- The configured Loki Gateway URL is incorrect.
+- Loki Gateway is unavailable.
+- Grafana cannot resolve or reach the Loki Service.
+- Loki data source configuration has not been applied.
+
+#### Resolution
+
+1. Verify that the Loki data source exists.
+2. Confirm that its URL points to the Loki Gateway Service.
+3. Check Loki and Gateway availability.
+4. Inspect Grafana logs if the connection error persists.
+5. Correct the data source configuration in the repository.
+6. Apply Terraform-managed changes through Terraform.
+
+### 8.6 Querying Application Logs
+
+Grafana Explore provides an interface for querying application logs stored in Loki.
+
+Open Grafana:
+
+```text
+http://localhost:3000
+```
+
+Navigate to **Explore**, select the **Loki** data source and execute the following LogQL queries.
+
+Retrieve all logs from the application namespace:
+
+```logql
+{namespace="devops-platform"}
+```
+
+Filter logs from the application container:
+
+```logql
+{namespace="devops-platform", container="axew-api"}
+```
+
+Find successful HTTP responses:
+
+```logql
+{namespace="devops-platform"} |= "status=200"
+```
+
+Filter logs containing errors:
+
+```logql
+{namespace="devops-platform"} |= "ERROR"
+```
+
+When investigating missing logs, verify the selected time range in Grafana Explore. A query may return no results simply because there has been no recent application activity.
+
+### 8.7 Validate Log Ingestion Through the Loki API
+
+Log ingestion can also be verified directly through the Loki HTTP API.
+
+Start port forwarding to the Loki Service:
+
+```bash
+kubectl port-forward -n monitoring \
+  svc/loki 3101:3100
+```
+
+In another terminal, define a one-hour query range:
+
+```bash
+START=$(date -u -d '1 hour ago' +%s)000000000
+END=$(date -u +%s)000000000
+```
+
+Execute a range query:
+
+```bash
+curl -G -s 'http://127.0.0.1:3101/loki/api/v1/query_range' \
+  --data-urlencode 'query={namespace="devops-platform"}' \
+  --data-urlencode "start=${START}" \
+  --data-urlencode "end=${END}" \
+  --data-urlencode 'limit=20' \
+  --data-urlencode 'direction=backward' \
+  | jq
+```
+
+A successful response should contain:
+
+- `"status": "success"`.
+- `"resultType": "streams"`.
+- One or more streams containing application log entries.
+
+Use `/query_range` for log queries. Loki does not support log stream queries through the instant query endpoint `/query`.
+
+### 8.8 Logging Troubleshooting Reference
+
+| Symptom                   | Component to Inspect | Initial Check                                     |
+| ------------------------- | -------------------- | ------------------------------------------------- |
+| Logs missing from Loki    | Alloy                | `kubectl get daemonset alloy -n monitoring`       |
+| Alloy Pods not ready      | Alloy                | `kubectl describe daemonset alloy -n monitoring`  |
+| Loki unavailable          | Loki                 | `kubectl get statefulset loki -n monitoring`      |
+| Storage unavailable       | Loki PVC             | `kubectl get pvc -n monitoring`                   |
+| Grafana cannot query logs | Grafana data source  | Grafana data source health API                    |
+| No recent log entries     | Application and Loki | Check application activity and Explore time range |
+
+### 8.9 Operational Considerations
+
+The Axew logging stack is designed for a local Kubernetes environment and portfolio demonstration.
+
+Current limitations include:
+
+- Loki runs with a single replica.
+- Loki uses filesystem storage backed by a `local-path` persistent volume.
+- Log retention is configured for 72 hours.
+- The local persistent volume is tied to the underlying Kind node storage.
+- The logging stack does not provide high availability or distributed storage.
+
+These limitations are intentional for the scope of the project and should be considered when evaluating production deployment requirements.
